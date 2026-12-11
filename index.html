@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hand Effects Web Demo</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #0d1117;
+      color: #e6edf3;
+      font-family: system-ui, -apple-system, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      gap: 12px;
+      padding: 16px;
+    }
+    .stage {
+      position: relative;
+      width: min(92vw, 720px);
+      aspect-ratio: 4 / 3;
+      border-radius: 14px;
+      overflow: hidden;
+      border: 1px solid #30363d;
+      background: #161b22;
+    }
+    video, canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1); /* efek cermin seperti kamera depan */
+    }
+    .hud {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      z-index: 3;
+      background: rgba(13, 17, 23, 0.75);
+      padding: 8px 12px;
+      border-radius: 10px;
+      font-size: 0.9rem;
+      border: 1px solid rgba(255,255,255,0.12);
+    }
+    button {
+      background: #238636;
+      color: #fff;
+      border: none;
+      padding: 10px 18px;
+      border-radius: 10px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { background: #2ea043; }
+  </style>
+</head>
+<body>
+  <button id="startBtn">Nyalakan Kamera &amp; Efek Tangan</button>
+  <div class="stage">
+    <div class="hud" id="status">Mode: Menunggu kamera...</div>
+    <video id="video" playsinline autoplay muted></video>
+    <canvas id="canvas"></canvas>
+  </div>
+
+  <script type="module">
+    import {
+      HandLandmarker,
+      FilesetResolver
+    } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+    const startBtn = document.getElementById("startBtn");
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
+    const statusEl = document.getElementById("status");
+
+    let handLandmarker = null;
+    let running = false;
+    const particles = [];
+
+    function spawnHeart(x, y) {
+      particles.push({
+        type: "heart",
+        x, y,
+        vx: (Math.random() - 0.5) * 2.5,
+        vy: -1.5 - Math.random() * 2.5,
+        size: 12 + Math.random() * 12,
+        life: 60
+      });
+    }
+
+    function spawnRain() {
+      particles.push({
+        type: "rain",
+        x: Math.random() * canvas.width,
+        y: -10,
+        vx: -1,
+        vy: 7 + Math.random() * 5,
+        len: 14 + Math.random() * 10,
+        life: 90
+      });
+    }
+
+    function drawHeart(x, y, size) {
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.fillStyle = "#ff4d6d";
+      ctx.beginPath();
+      ctx.moveTo(0, size / 4);
+      ctx.bezierCurveTo(size / 2, -size / 2, size, size / 4, 0, size);
+      ctx.bezierCurveTo(-size, size / 4, -size / 2, -size / 2, 0, size / 4);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    function isThumbDown(lm) {
+      // Landmark 4 (ujung jempol) jauh di bawah landmark 2 (pangkal jempol) & 17
+      return lm[4].y > lm[2].y + 0.06 && lm[8].y > lm[6].y;
+    }
+
+    function isMetalPose(lm) {
+      // Telunjuk (8 > 6) dan kelingking (20 > 18) terangkat; jari tengah (12 < 10) dan manis (16 < 14) terlipat
+      const indexUp = lm[8].y < lm[6].y;
+      const pinkyUp = lm[20].y < lm[18].y;
+      const middleDown = lm[12].y > lm[10].y;
+      const ringDown = lm[16].y > lm[14].y;
+      return indexUp && pinkyUp && middleDown && ringDown;
+    }
+
+    function updateAndDrawParticles() {
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const p = particles[i];
+        p.x += p.vx;
+        p.y += p.vy;
+        p.life--;
+
+        if (p.type === "heart") {
+          drawHeart(p.x, p.y, p.size);
+        } else if (p.type === "rain") {
+          ctx.strokeStyle = "rgba(130, 200, 255, 0.75)";
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(p.x, p.y);
+          ctx.lineTo(p.x + p.vx * 2, p.y + p.len);
+          ctx.stroke();
+        }
+
+        if (p.life <= 0 || p.y > canvas.height + 30) {
+          particles.splice(i, 1);
+        }
+      }
+    }
+
+    async function init() {
+      startBtn.disabled = true;
+      statusEl.textContent = "Memuat model deteksi tangan...";
+
+      const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+      );
+
+      handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath:
+            "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+          delegate: "GPU"
+        },
+        runningMode: "VIDEO",
+        numHands: 2
+      });
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: 640, height: 480 },
+        audio: false
+      });
+      video.srcObject = stream;
+      await video.play();
+
+      canvas.width = video.videoWidth || 640;
+      canvas.height = video.videoHeight || 480;
+      running = true;
+      statusEl.textContent = "Mode: Aktif — coba pose jempol bawah, metal, atau dekatkan kedua tangan";
+      loop();
+    }
+
+    let lastVideoTime = -1;
+
+    function loop() {
+      if (!running) return;
+
+      if (video.currentTime !== lastVideoTime) {
+        lastVideoTime = video.currentTime;
+        const results = handLandmarker.detectForVideo(video, performance.now());
+
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        let modeText = "Normal";
+        const hands = results.landmarks || [];
+
+        if (hands.length >= 2) {
+          const h1 = hands[0][9];
+          const h2 = hands[1][9];
+          const dist = Math.hypot(h1.x - h2.x, h1.y - h2.y);
+          if (dist < 0.25) {
+            modeText = "Love 2 Tangan";
+            for (let k = 0; k < 4; k++) {
+              spawnHeart(((h1.x + h2.x) / 2) * canvas.width, ((h1.y + h2.y) / 2) * canvas.height);
+            }
+          }
+        }
+
+        hands.forEach((lm) => {
+          // Gambar titik sendi jari
+          ctx.fillStyle = "#ff4d6d";
+          lm.forEach((pt) => {
+            ctx.beginPath();
+            ctx.arc(pt.x * canvas.width, pt.y * canvas.height, 4, 0, Math.PI * 2);
+            ctx.fill();
+          });
+
+          if (isThumbDown(lm)) {
+            modeText = "Hujan";
+            for (let r = 0; r < 5; r++) spawnRain();
+          } else if (isMetalPose(lm)) {
+            modeText = "Metal";
+            const idx = lm[8];
+            const pnk = lm[20];
+            ctx.strokeStyle = "#ff2a55";
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.moveTo(idx.x * canvas.width, idx.y * canvas.height);
+            ctx.lineTo(pnk.x * canvas.width, pnk.y * canvas.height);
+            ctx.stroke();
+          }
+        });
+
+        statusEl.textContent = `Mode: ${modeText}`;
+      }
+
+      updateAndDrawParticles();
+      requestAnimationFrame(loop);
+    }
+
+    startBtn.addEventListener("click", init);
+  </script>
+</body>
+</html>
